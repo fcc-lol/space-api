@@ -55,7 +55,7 @@ The cache singleton (`modules/cache.js`) is imported directly by each module. Ca
 | `spaceWeather.js` | NASA DONKI | Solar flares, CMEs, SEPs |
 | `earthNow.js` | NASA EPIC | Earth imagery |
 | `sunImages.js` | Helioviewer | Solar imagery by wavelength |
-| `moonData.js` | NASA Dial-a-Moon + USNO | Moon phase, rise/set, imagery |
+| `moonData.js` | suncalc (local) + NASA Dial-a-Moon (optional) | Moon phase, rise/set/transit, imagery |
 | `nearEarthObjects.js` | NASA NEO | Asteroids |
 | `spaceFlight.js` | The Space Devs | Launches, events, launch vehicles |
 | `satellites.js` | N2YO | Satellites above location, positions |

@@ -6,6 +6,37 @@ dotenv.config();
 
 const API_BASE_URL = 'https://helioviewer-api.ias.u-psud.fr/v2';
 
+// Screenshots try the main Helioviewer API first (~2s) and fall back to the
+// IAS mirror (~6s) if it's down or slow.
+const HELIOVIEWER_HOSTS = [
+  'https://api.helioviewer.org/v2',
+  'https://helioviewer-api.ias.u-psud.fr/v2',
+];
+const HELIOVIEWER_TIMEOUT_MS = 15000;
+
+const fetchHelioviewer = async (pathAndQuery, { expectImage = false } = {}) => {
+  let lastError;
+  for (const host of HELIOVIEWER_HOSTS) {
+    try {
+      const response = await fetch(`${host}${pathAndQuery}`, {
+        signal: AbortSignal.timeout(HELIOVIEWER_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        throw new Error(`${response.status} ${response.statusText}`);
+      }
+      const contentType = response.headers.get('content-type') || '';
+      if (expectImage && !contentType.includes('image/png')) {
+        throw new Error(`Screenshot API error: ${(await response.text()).slice(0, 200)}`);
+      }
+      return response;
+    } catch (error) {
+      console.warn(`Helioviewer ${host} failed: ${error.message}`);
+      lastError = error;
+    }
+  }
+  throw lastError;
+};
+
 // Default data sources for different sun images
 // Using popular SDO AIA wavelengths for different solar phenomena
 const DEFAULT_SOURCES = {
@@ -222,8 +253,9 @@ export const getSunScreenshot = async (
     // Query getClosestImage first to learn the actual observation date
     let observationDate = null;
     try {
-      const metaUrl = `${API_BASE_URL}/getClosestImage/?date=${targetDate}&sourceId=${sourceId}`;
-      const metaRes = await fetch(metaUrl);
+      const metaRes = await fetchHelioviewer(
+        `/getClosestImage/?date=${targetDate}&sourceId=${sourceId}`,
+      );
       if (metaRes.ok) {
         const meta = await metaRes.json();
         if (meta && meta.date) {
@@ -237,23 +269,11 @@ export const getSunScreenshot = async (
 
     const layers = `[${sourceId},1,100]`; // [sourceId, visible, opacity]
 
-    const url = `${API_BASE_URL}/takeScreenshot/?date=${targetDate}&imageScale=${imageScale}&layers=${encodeURIComponent(layers)}&width=${width}&height=${height}&x0=0&y0=0&display=true`;
+    const query = `/takeScreenshot/?date=${targetDate}&imageScale=${imageScale}&layers=${encodeURIComponent(layers)}&width=${width}&height=${height}&x0=0&y0=0&display=true`;
 
-    console.log(`Taking sun screenshot from: ${url}`);
+    console.log(`Taking sun screenshot: ${query}`);
 
-    const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error(
-        `Failed to take sun screenshot: ${response.status} ${response.statusText}`,
-      );
-    }
-
-    // Check content type
-    const contentType = response.headers.get('content-type');
-    if (contentType && !contentType.includes('image/png')) {
-      const errorText = await response.text();
-      throw new Error(`Screenshot API error: ${errorText}`);
-    }
+    const response = await fetchHelioviewer(query, { expectImage: true });
 
     const imageBuffer = await response.arrayBuffer();
     return { imageBuffer, observationDate };
@@ -300,14 +320,12 @@ export const getSunImageMetadataCached = async (
 export const getSunScreenshotCached = async (wavelength = '193', width = 1024, height = 1024, date = null) => {
   const dateKey = date || 'latest';
   const key = `sun_screenshot_${wavelength}_${width}x${height}_${dateKey}`;
-  let data = cache.get(key);
-  if (!data) {
-    data = await getSunScreenshot(dateKey, wavelength, width, height);
-    // Historical dates can be cached longer since they don't change
-    const ttl = date ? 60 * 60 * 1000 : 10 * 60 * 1000; // 1 hour for historical, 10 min for live
-    cache.set(key, data, ttl);
-  }
-  return data; // { imageBuffer, observationDate }
+  // Historical dates can be cached longer since they don't change
+  const ttl = date ? 60 * 60 * 1000 : 10 * 60 * 1000; // 1 hour for historical, 10 min for live
+  // Stale-while-revalidate: requests never wait on Helioviewer once warm
+  return cache.getOrFetch(key, ttl, () =>
+    getSunScreenshot(dateKey, wavelength, width, height),
+  ); // { imageBuffer, observationDate }
 };
 
 export const getSunDataSourcesCached = async () => {

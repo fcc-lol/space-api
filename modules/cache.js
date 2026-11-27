@@ -1,3 +1,5 @@
+const STALE_MAX_AGE = 24 * 60 * 60 * 1000;
+
 class Cache {
   constructor() {
     this.cache = new Map();
@@ -43,6 +45,42 @@ class Cache {
       duration: duration || this.defaultCacheDuration,
     });
     console.log(`Cached data for ${key}`);
+  }
+
+  // Stale-while-revalidate: return fresh data from cache; if the entry has
+  // expired, return the stale copy immediately and refresh it in the background.
+  // Only waits on `fetchFn` when nothing has ever been cached for `key`.
+  // Concurrent misses share one in-flight request. If a refresh fails, the
+  // last good value keeps being served.
+  async getOrFetch(key, duration, fetchFn) {
+    if (!this.inFlight) this.inFlight = new Map();
+    if (!this.staleKeys) this.staleKeys = new Set();
+    this.staleKeys.add(key);
+
+    const startFetch = () => {
+      if (!this.inFlight.has(key)) {
+        const promise = Promise.resolve()
+          .then(fetchFn)
+          .then((data) => {
+            this.set(key, data, duration);
+            return data;
+          })
+          .finally(() => this.inFlight.delete(key));
+        this.inFlight.set(key, promise);
+      }
+      return this.inFlight.get(key);
+    };
+
+    if (this.has(key)) return this.cache.get(key);
+
+    if (this.cache.has(key)) {
+      startFetch().catch((error) =>
+        console.error(`Background refresh failed for ${key}, serving stale data:`, error.message),
+      );
+      return this.cache.get(key);
+    }
+
+    return startFetch();
   }
 
   // Peek at raw cached data regardless of expiry (for diagnostics/UI)
@@ -109,7 +147,10 @@ class Cache {
     const now = Date.now();
     for (const [key, timestampData] of this.timestamps) {
       const duration = this._getCacheDuration(key);
-      if (now - timestampData.timestamp >= duration) {
+      const age = now - timestampData.timestamp;
+      // Stale-while-revalidate entries are kept (up to a day) as a fallback
+      const keepStale = this.staleKeys?.has(key) && age < STALE_MAX_AGE;
+      if (age >= duration && !keepStale) {
         this.cache.delete(key);
         this.timestamps.delete(key);
         console.log(`Cleaned up expired cache entry: ${key}`);

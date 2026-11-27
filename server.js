@@ -104,6 +104,8 @@ cache.registerRefreshFunction('launchVehicles', () =>
   getLauncherConfigurationsCached(),
 );
 cache.registerRefreshFunction('moonData', () => getMoonDataCached());
+// Keep the dashboards' sun image warm so requests never wait on Helioviewer
+cache.registerRefreshFunction('sunScreenshot304', () => getSunScreenshotCached('304'));
 cache.registerRefreshFunction('aurora_kp_forecast', () => getKpForecastCached());
 cache.registerRefreshFunction('aurora_ovation', () => getOvationCached());
 
@@ -116,6 +118,11 @@ setInterval(
   },
   15 * 60 * 1000,
 ); // Refresh every 15 minutes
+
+// Warm the slow, frequently-requested endpoints on boot
+Promise.allSettled([getMoonDataCached(), getSunScreenshotCached('304')]).then(
+  (results) => console.log('Warm-up:', results.map((r) => r.status).join(', ')),
+);
 
 app.get('/', (req, res) => {
   res.send('space-api');

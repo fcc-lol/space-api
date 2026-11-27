@@ -1,337 +1,174 @@
 import fetch from 'node-fetch';
-import * as cheerio from 'cheerio';
+import SunCalc from 'suncalc';
 import cache from './cache.js';
 import { convertDmsToDecimal } from './coordinates.js';
+import { computeMoonData, getMoonTimes, getPhaseName, formatTime } from './moonCompute.js';
+
+// Rise/set/transit, phase name and illumination are computed locally with suncalc.
+// (They used to come from aa.usno.navy.mil, which now resets every connection.)
+// NASA Dial-a-Moon (via the Cloudflare Worker proxy) is optional enrichment:
+// if it's slow or down, the computed values are returned instead.
 
 const NASA_SVS_PROXY = 'https://nasa-svs-proxy.fcc-lol.workers.dev';
+const NASA_TIMEOUT_MS = 6000;
+const MOON_CACHE_MS = 15 * 60 * 1000;
 
 // Default to NYC coordinates
 const DEFAULT_COORDS = convertDmsToDecimal(`40°41'34.4"N 73°58'54.2"W`);
 
-/**
- * Helper function to convert 24-hour time to 12-hour format
- */
-function convertTo12Hour(time24) {
-  if (!time24 || time24 === '----') return time24;
+const PRINCIPAL_PHASES = [
+  { at: 0.25, name: 'First Quarter' },
+  { at: 0.5, name: 'Full Moon' },
+  { at: 0.75, name: 'Last Quarter' },
+  { at: 1, name: 'New Moon' },
+];
 
-  // Parse the time string (format: HH:MM or H:MM)
-  const match = time24.match(/^(\d{1,2}):(\d{2})$/);
-  if (!match) return time24;
-
-  let hours = parseInt(match[1], 10);
-  const minutes = match[2];
-
-  const period = hours >= 12 ? 'PM' : 'AM';
-
-  // Convert to 12-hour format
-  if (hours === 0) {
-    hours = 12;
-  } else if (hours > 12) {
-    hours = hours - 12;
-  }
-
-  return `${hours}:${minutes} ${period}`;
+function nycIsoMinute(date) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York',
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).formatToParts(date);
+  const get = (type) => parts.find((p) => p.type === type).value;
+  return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}`;
 }
 
-/**
- * Parse USNO HTML response to extract moon data
- */
-function parseUSNOHTML(html) {
-  const $ = cheerio.load(html);
+// Next principal phase, e.g. "Full Moon on Dec 23 at 8:28 PM"
+function getNextPrincipalPhase(date) {
+  const cycleAt = (t) => SunCalc.getMoonIllumination(new Date(t)).phase;
+  const start = date.getTime();
+  const startCycle = cycleAt(start);
+  const next = PRINCIPAL_PHASES.find((p) => p.at > startCycle + 1e-6);
 
-  const moonData = {
-    rise: null,
-    upperTransit: null,
-    set: null,
-    phase: null,
-    illumination: null,
+  // Unwrapped phase progress since `start` (handles the 1 -> 0 wrap at new moon)
+  const progress = (t) => {
+    let c = cycleAt(t);
+    if (c < startCycle - 0.5) c += 1;
+    return c;
   };
 
-  // Get all text content for easier parsing
-  const bodyText = $('body').text();
+  let lo = start;
+  let hi = start;
+  const HOUR = 3600 * 1000;
+  while (progress(hi) < next.at && hi - start < 31 * 24 * HOUR) hi += 6 * HOUR;
+  while (hi - lo > 60 * 1000) {
+    const mid = (lo + hi) / 2;
+    if (progress(mid) < next.at) lo = mid;
+    else hi = mid;
+  }
 
-  // Find all tables
-  const tables = $('table');
-
-  tables.each((i, table) => {
-    const rows = $(table).find('tr');
-    let inMoonSection = false;
-
-    rows.each((j, row) => {
-      const cells = $(row).find('td, th');
-
-      // Check all cells to find section headers
-      if (cells.length === 1) {
-        const headerText = $(cells[0]).text().trim();
-
-        if (headerText === 'Moon') {
-          inMoonSection = true;
-          return; // continue
-        } else if (headerText === 'Sun') {
-          inMoonSection = false;
-        }
-      }
-
-      // Parse moon data when we're in the Moon section
-      if (inMoonSection && cells.length === 2) {
-        const label = $(cells[0]).text().trim();
-        const value = $(cells[1]).text().trim();
-
-        if (label === 'Rise' && value) {
-          moonData.rise = convertTo12Hour(value);
-        } else if (label === 'Upper Transit' && value) {
-          moonData.upperTransit = convertTo12Hour(value);
-        } else if (label === 'Set' && value) {
-          moonData.set = convertTo12Hour(value);
-        }
-      }
-    });
+  const when = new Date(hi);
+  const day = when.toLocaleDateString('en-US', {
+    timeZone: 'America/New_York',
+    month: 'short',
+    day: 'numeric',
   });
-
-  // Extract phase name (e.g., "Waning Gibbous")
-  const phaseMatch = bodyText.match(
-    /Phase of the moon[^:]*:\s*([^\s]+(?:\s+[^\s]+)*?)\s+with/i,
-  );
-  if (phaseMatch) {
-    moonData.phase = phaseMatch[1].trim();
-  }
-
-  // Extract illumination percentage
-  const illumMatch = bodyText.match(
-    /(\d+)%\s+of the Moon'?s visible disk illuminated/i,
-  );
-  if (illumMatch) {
-    moonData.illumination = parseInt(illumMatch[1]);
-  }
-
-  // Extract primary phase information
-  const primaryPhaseMatch = bodyText.match(
-    /Closest Primary Moon Phase:\s*([^\n]+)/i,
-  );
-  if (primaryPhaseMatch) {
-    moonData.primaryPhase = primaryPhaseMatch[1].trim();
-  }
-
-  return moonData;
+  return `${next.name} on ${day} at ${formatTime(when)}`;
 }
 
-/**
- * Fetch NASA Dial-a-Moon data via Cloudflare Worker proxy
- */
 async function fetchNASAMoonData(isoTime) {
-  const response = await fetch(`${NASA_SVS_PROXY}/${isoTime}`);
-
+  const response = await fetch(`${NASA_SVS_PROXY}/${isoTime}`, {
+    signal: AbortSignal.timeout(NASA_TIMEOUT_MS),
+  });
   if (!response.ok) {
     throw new Error(`NASA SVS proxy returned ${response.status} ${response.statusText}`);
   }
-
   return await response.json();
 }
 
-/**
- * Fetch USNO moon data
- */
-async function fetchUSNOMoonData(dateStr, lat, lon) {
-  // Determine the current timezone offset for America/New_York
-  // This automatically accounts for DST (EST is UTC-5, EDT is UTC-4)
-  const testDate = new Date(dateStr + 'T12:00:00');
-  const utcDate = new Date(
-    testDate.toLocaleString('en-US', { timeZone: 'UTC' }),
-  );
-  const nycDate = new Date(
-    testDate.toLocaleString('en-US', { timeZone: 'America/New_York' }),
-  );
-  const tzOffset = (nycDate - utcDate) / (1000 * 60 * 60); // Offset in hours
+const toHttps = (image) =>
+  image?.url ? { ...image, url: image.url.replace(/^http:/, 'https:') } : image ?? null;
 
-  const tzSign = tzOffset < 0 ? -1 : 1;
-  const tzAbs = Math.abs(tzOffset);
-
-  const params = new URLSearchParams({
-    date: dateStr,
-    lat: lat.toFixed(4),
-    lon: lon.toFixed(4),
-    label: '',
-    tz: tzAbs.toFixed(2),
-    tz_sign: tzSign,
-    tz_label: 'false',
-    dst: 'false',
-  });
-
-  const url = `https://aa.usno.navy.mil/calculated/rstt/oneday?${params.toString()}`;
-
-  const response = await fetch(url);
-
-  if (!response.ok) {
-    throw new Error(
-      `Failed to fetch USNO moon data: ${response.status} ${response.statusText}`,
-    );
-  }
-
-  const html = await response.text();
-  return parseUSNOHTML(html);
-}
-
-/**
- * Get combined moon data from NASA and USNO sources
- */
-async function getMoonData(lat = null, lon = null) {
-  // Use provided coordinates or default to NYC
-  const latitude = lat !== null ? lat : DEFAULT_COORDS.latitude;
-  const longitude = lon !== null ? lon : DEFAULT_COORDS.longitude;
-
-  // Get current time in NYC timezone
+async function getMoonData(latitude, longitude) {
   const now = new Date();
-  const nycTime = new Date(
-    now.toLocaleString('en-US', { timeZone: 'America/New_York' }),
-  );
+  const isoTime = nycIsoMinute(now);
+  const computed = computeMoonData(now, latitude, longitude);
 
-  // Format: YYYY-MM-DDTHH:MM
-  const year = nycTime.getFullYear();
-  const month = String(nycTime.getMonth() + 1).padStart(2, '0');
-  const day = String(nycTime.getDate()).padStart(2, '0');
-  const hours = String(nycTime.getHours()).padStart(2, '0');
-  const minutes = String(nycTime.getMinutes()).padStart(2, '0');
-  const isoTime = `${year}-${month}-${day}T${hours}:${minutes}`;
-  const dateStr = `${year}-${month}-${day}`;
-
+  let nasa = null;
   try {
-    const [nasaMoonData, usnoData] = await Promise.all([
-      fetchNASAMoonData(isoTime),
-      fetchUSNOMoonData(dateStr, latitude, longitude),
-    ]);
-
-    return {
-      phase: {
-        percent: nasaMoonData.phase,
-        name: usnoData.phase,
-        illumination: usnoData.illumination,
-        illuminationUnit: '%',
-        age: nasaMoonData.age,
-        ageUnit: 'days',
-      },
-      times: {
-        rise: usnoData.rise,
-        set: usnoData.set,
-        upperTransit: usnoData.upperTransit,
-      },
-      position: {
-        distance: nasaMoonData.distance,
-        distanceUnit: 'km',
-        diameter: nasaMoonData.diameter,
-        diameterUnit: 'arcseconds',
-        j2000_ra: nasaMoonData.j2000_ra,
-        j2000_dec: nasaMoonData.j2000_dec,
-        subsolar_lon: nasaMoonData.subsolar_lon,
-        subsolar_lat: nasaMoonData.subsolar_lat,
-        subearth_lon: nasaMoonData.subearth_lon,
-        subearth_lat: nasaMoonData.subearth_lat,
-        posangle: nasaMoonData.posangle,
-        angleUnit: 'degrees',
-      },
-      images: {
-        standard: nasaMoonData.image,
-        highres: nasaMoonData.image_highres,
-        south_up: nasaMoonData.su_image,
-        south_up_highres: nasaMoonData.su_image_highres,
-      },
-      obscuration: nasaMoonData.obscuration,
-      obscurationUnit: '%',
-      nextPhase: usnoData.primaryPhase,
-      location: {
-        latitude,
-        longitude,
-      },
-      timestamp: now.toISOString(),
-      time: isoTime,
-    };
+    // Dial-a-Moon interprets the timestamp as UTC
+    nasa = await fetchNASAMoonData(now.toISOString().slice(0, 16));
   } catch (error) {
-    console.error('Error fetching moon data:', error);
-    throw error;
+    console.warn('NASA moon data unavailable, using computed values:', error.message);
   }
+
+  return {
+    phase: {
+      ...computed.phase,
+      percent: nasa?.phase ?? computed.phase.percent,
+      age: nasa?.age ?? computed.phase.age,
+    },
+    times: computed.times,
+    position: {
+      ...computed.position,
+      distance: nasa?.distance ?? computed.position.distance,
+      diameter: nasa?.diameter ?? computed.position.diameter,
+      posangle: nasa?.posangle ?? computed.position.posangle,
+      j2000_ra: nasa?.j2000_ra ?? null,
+      j2000_dec: nasa?.j2000_dec ?? null,
+      subsolar_lon: nasa?.subsolar_lon ?? null,
+      subsolar_lat: nasa?.subsolar_lat ?? null,
+      subearth_lon: nasa?.subearth_lon ?? null,
+      subearth_lat: nasa?.subearth_lat ?? null,
+    },
+    images: {
+      standard: toHttps(nasa?.image),
+      highres: toHttps(nasa?.image_highres),
+      south_up: toHttps(nasa?.su_image),
+      south_up_highres: toHttps(nasa?.su_image_highres),
+    },
+    obscuration: nasa?.obscuration ?? computed.obscuration,
+    obscurationUnit: '%',
+    nextPhase: getNextPrincipalPhase(now),
+    source: nasa ? 'nasa+computed' : 'computed',
+    location: { latitude, longitude },
+    timestamp: now.toISOString(),
+    time: isoTime,
+  };
 }
 
+const resolveCoords = (lat, lon) => ({
+  latitude: lat !== null && !Number.isNaN(lat) ? lat : DEFAULT_COORDS.latitude,
+  longitude: lon !== null && !Number.isNaN(lon) ? lon : DEFAULT_COORDS.longitude,
+});
+
 /**
- * Get cached moon data
+ * Get cached moon data. Served instantly from cache (stale-while-revalidate);
+ * refreshed in the background every 15 minutes.
  */
 export async function getMoonDataCached(lat = null, lon = null) {
-  // Create a cache key that includes coordinates and rounds to 15-minute intervals
-  const now = new Date();
-  const roundedMinutes = Math.floor(now.getMinutes() / 15) * 15;
-  const cacheTime = new Date(now);
-  cacheTime.setMinutes(roundedMinutes, 0, 0);
-
-  const latitude = lat !== null ? lat : DEFAULT_COORDS.latitude;
-  const longitude = lon !== null ? lon : DEFAULT_COORDS.longitude;
-
-  const cacheKey = `moon_${latitude.toFixed(4)}_${longitude.toFixed(
-    4,
-  )}_${cacheTime.getTime()}`;
-
-  let response = cache.get(cacheKey);
-
-  if (!response) {
-    response = await getMoonData(latitude, longitude);
-    cache.set(cacheKey, response, 15 * 60 * 1000); // Cache for 15 minutes
-  }
-
-  return response;
+  const { latitude, longitude } = resolveCoords(lat, lon);
+  const key = `moon_${latitude.toFixed(4)}_${longitude.toFixed(4)}`;
+  return cache.getOrFetch(key, MOON_CACHE_MS, () => getMoonData(latitude, longitude));
 }
 
 /**
- * Get just computed moon data (formerly NASA dial-a-moon)
+ * Get just NASA Dial-a-Moon data
  */
 export async function getNASAMoonDataCached() {
-  const now = new Date();
-  const nycTime = new Date(now.toLocaleString('en-US', { timeZone: 'America/New_York' }));
-
-  const year = nycTime.getFullYear();
-  const month = String(nycTime.getMonth() + 1).padStart(2, '0');
-  const day = String(nycTime.getDate()).padStart(2, '0');
-  const hours = String(nycTime.getHours()).padStart(2, '0');
-  const minutes = String(nycTime.getMinutes()).padStart(2, '0');
-  const isoTime = `${year}-${month}-${day}T${hours}:${minutes}`;
-
-  const roundedMinutes = Math.floor(now.getMinutes() / 15) * 15;
-  const cacheTime = new Date(now);
-  cacheTime.setMinutes(roundedMinutes, 0, 0);
-  const cacheKey = `nasa_moon_${cacheTime.getTime()}`;
-
-  let response = cache.get(cacheKey);
-  if (!response) {
-    response = await fetchNASAMoonData(isoTime);
-    cache.set(cacheKey, response, 15 * 60 * 1000);
-  }
-  return response;
+  return cache.getOrFetch('nasa_moon', MOON_CACHE_MS, () =>
+    fetchNASAMoonData(new Date().toISOString().slice(0, 16)),
+  );
 }
 
 /**
- * Get just USNO moon data (without NASA)
+ * Rise/set/transit, phase and illumination for today (formerly from USNO; now computed)
  */
 export async function getUSNOMoonDataCached(lat = null, lon = null) {
-  const latitude = lat !== null ? lat : DEFAULT_COORDS.latitude;
-  const longitude = lon !== null ? lon : DEFAULT_COORDS.longitude;
-
+  const { latitude, longitude } = resolveCoords(lat, lon);
   const now = new Date();
-  const nycTime = new Date(
-    now.toLocaleString('en-US', { timeZone: 'America/New_York' }),
-  );
-
-  const year = nycTime.getFullYear();
-  const month = String(nycTime.getMonth() + 1).padStart(2, '0');
-  const day = String(nycTime.getDate()).padStart(2, '0');
-  const dateStr = `${year}-${month}-${day}`;
-
-  // Round to daily caching since USNO data is day-specific
-  const cacheKey = `usno_moon_${dateStr}_${latitude.toFixed(
-    4,
-  )}_${longitude.toFixed(4)}`;
-
-  let response = cache.get(cacheKey);
-
-  if (!response) {
-    response = await fetchUSNOMoonData(dateStr, latitude, longitude);
-    cache.set(cacheKey, response, 60 * 60 * 1000); // Cache for 1 hour
-  }
-
-  return response;
+  const times = getMoonTimes(now, latitude, longitude);
+  const illum = SunCalc.getMoonIllumination(now);
+  return {
+    rise: formatTime(times.rise),
+    upperTransit: formatTime(times.upperTransit),
+    set: formatTime(times.set),
+    phase: getPhaseName(illum.phase),
+    illumination: Math.round(illum.fraction * 100),
+    primaryPhase: getNextPrincipalPhase(now),
+  };
 }

@@ -71,9 +71,9 @@ All accept `?date=YYYY-MM-DD` (or `latest`) and `?variant=natural|enhanced`.
 | `GET /earthnow/imageurl` | Returns image URL as JSON |
 | `GET /earthnow/metadata` | Image metadata |
 
-### Moon (NASA Dial-a-Moon + USNO)
+### Moon (computed locally + NASA Dial-a-Moon)
 
-`GET /moon?lat=40.69&lon=-73.98` — defaults to NYC. Returns phase, rise/set times, imagery, illumination, position.
+`GET /moon?lat=40.69&lon=-73.98` — defaults to NYC. Returns phase, rise/set/transit times, imagery, illumination, position. Rise/set/transit, phase name and illumination are computed with suncalc (USNO's API is unreachable); NASA Dial-a-Moon values are merged in when the proxy responds (`source: "nasa+computed"`), otherwise computed values are used (`source: "computed"`).
 
 ### Near Earth Objects
 
