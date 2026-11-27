@@ -1,6 +1,7 @@
 import fetch from 'node-fetch';
 import dotenv from 'dotenv';
 import cache from './cache.js';
+import sharp from 'sharp';
 
 dotenv.config();
 
@@ -549,4 +550,45 @@ export const getWavelengthDescription = (wavelength) => {
   };
 
   return descriptions[wavelength] || `Unknown wavelength: ${wavelength}`;
+};
+
+// Re-encoded/resized versions of a screenshot (e.g. a 66 KB WebP instead of
+// the ~960 KB PNG). Memoized per source screenshot, so they stay in sync with
+// the cached PNG and each variant is encoded once.
+const encodedVariants = new WeakMap();
+const SUN_FORMATS = {
+  webp: { contentType: 'image/webp', encode: (img) => img.webp({ quality: 80 }) },
+  jpeg: { contentType: 'image/jpeg', encode: (img) => img.jpeg({ quality: 82, mozjpeg: true }) },
+  png: { contentType: 'image/png', encode: (img) => img.png() },
+};
+
+export const getSunImageVariantCached = async ({
+  wavelength = '193',
+  width = 1024,
+  height = 1024,
+  date = null,
+  format = 'png',
+  size = null,
+}) => {
+  const screenshot = await getSunScreenshotCached(wavelength, width, height, date);
+  const target = SUN_FORMATS[format] ? format : 'png';
+  if (target === 'png' && !size) {
+    return { ...screenshot, contentType: 'image/png' };
+  }
+
+  if (!encodedVariants.has(screenshot)) encodedVariants.set(screenshot, new Map());
+  const variants = encodedVariants.get(screenshot);
+  const variantKey = `${target}_${size || 'full'}`;
+  if (!variants.has(variantKey)) {
+    let img = sharp(Buffer.from(screenshot.imageBuffer));
+    if (size) img = img.resize(size, size, { fit: 'inside' });
+    const promise = SUN_FORMATS[target].encode(img).toBuffer();
+    promise.catch(() => variants.delete(variantKey));
+    variants.set(variantKey, promise);
+  }
+  return {
+    imageBuffer: await variants.get(variantKey),
+    observationDate: screenshot.observationDate,
+    contentType: SUN_FORMATS[target].contentType,
+  };
 };

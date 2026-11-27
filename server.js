@@ -8,6 +8,7 @@ import {
 } from './modules/earthNow.js';
 import {
   getSunScreenshotCached,
+  getSunImageVariantCached,
   getSunDataSourcesCached,
   getAvailableWavelengths,
   getWavelengthDescription,
@@ -105,7 +106,9 @@ cache.registerRefreshFunction('launchVehicles', () =>
 );
 cache.registerRefreshFunction('moonData', () => getMoonDataCached());
 // Keep the dashboards' sun image warm so requests never wait on Helioviewer
-cache.registerRefreshFunction('sunScreenshot304', () => getSunScreenshotCached('304'));
+cache.registerRefreshFunction('sunScreenshot304', () =>
+  getSunImageVariantCached({ wavelength: '304', format: 'webp', size: 768 }),
+);
 cache.registerRefreshFunction('aurora_kp_forecast', () => getKpForecastCached());
 cache.registerRefreshFunction('aurora_ovation', () => getOvationCached());
 
@@ -120,7 +123,10 @@ setInterval(
 ); // Refresh every 15 minutes
 
 // Warm the slow, frequently-requested endpoints on boot
-Promise.allSettled([getMoonDataCached(), getSunScreenshotCached('304')]).then(
+Promise.allSettled([
+  getMoonDataCached(),
+  getSunImageVariantCached({ wavelength: '304', format: 'webp', size: 768 }),
+]).then(
   (results) => console.log('Warm-up:', results.map((r) => r.status).join(', ')),
 );
 
@@ -269,11 +275,20 @@ app.get('/sun/image', async (req, res) => {
     const width = parseInt(req.query.width) || 1024;
     const height = parseInt(req.query.height) || 1024;
     const date = req.query.date || null;
+    const format = req.query.format || 'png'; // png | webp | jpeg
+    const size = Math.min(parseInt(req.query.size) || 0, 4096) || null; // resize to fit size x size
 
-    const { imageBuffer, observationDate } = await getSunScreenshotCached(wavelength, width, height, date);
+    const { imageBuffer, observationDate, contentType } = await getSunImageVariantCached({
+      wavelength,
+      width,
+      height,
+      date,
+      format,
+      size,
+    });
 
     const headers = {
-      'Content-Type': 'image/png',
+      'Content-Type': contentType,
       'Content-Length': imageBuffer.byteLength,
       'Cache-Control': 'public, max-age=600',
     };
