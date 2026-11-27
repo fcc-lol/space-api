@@ -1,6 +1,6 @@
 import SunCalc from 'suncalc';
 
-// Keep in sync with space-dashboard/src/lib/moon.js
+// Moon calculations for /moon (the dashboard reads these from the API)
 // Local moon calculations (replaces USNO + NASA Dial-a-Moon lookups).
 // Everything here runs in a few milliseconds, so the moon dashboard can render
 // immediately without waiting on any network request.
@@ -108,6 +108,27 @@ export function getPhaseName(phase) {
   return "Waning Crescent";
 }
 
+// Days since the previous new moon. (illum.phase * mean month is off by up to
+// ~0.5 day because the moon's orbital speed varies, so find the actual new moon.)
+export function getMoonAge(date) {
+  const cycleAt = (t) => SunCalc.getMoonIllumination(new Date(t)).phase;
+  const HOUR = 3600 * 1000;
+  const now = date.getTime();
+  // Step back until the phase wraps from ~1 to ~0 (new moon), then bisect
+  let hi = now;
+  let lo = now - 6 * HOUR;
+  while (cycleAt(lo) < cycleAt(hi) + 0.5 && now - lo < 32 * 24 * HOUR) {
+    hi = lo;
+    lo -= 6 * HOUR;
+  }
+  while (hi - lo > 60 * 1000) {
+    const mid = (lo + hi) / 2;
+    if (cycleAt(mid) > 0.5) lo = mid;
+    else hi = mid;
+  }
+  return (now - hi) / (24 * HOUR);
+}
+
 // Same shape as the space-api /moon response
 export function computeMoonData(date, lat, lng) {
   const illum = SunCalc.getMoonIllumination(date);
@@ -125,7 +146,7 @@ export function computeMoonData(date, lat, lng) {
       name: getPhaseName(illum.phase),
       illumination: illum.fraction * 100,
       illuminationUnit: "%",
-      age: illum.phase * SYNODIC_MONTH,
+      age: getMoonAge(date),
       ageUnit: "days",
       fraction: illum.fraction,
       cycle: illum.phase,
