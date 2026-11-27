@@ -269,13 +269,16 @@ app.get('/sun/imageurl', async (req, res) => {
   }
 });
 
-app.get('/sun/image', async (req, res) => {
+// /sun/image.webp (or .jpg/.png) is the same endpoint with a file extension,
+// which lets Cloudflare cache it at the edge (it only caches by extension).
+app.get(['/sun/image', '/sun/image.:ext(webp|jpg|jpeg|png)'], async (req, res) => {
   try {
     const wavelength = req.query.wavelength || '193';
     const width = parseInt(req.query.width) || 1024;
     const height = parseInt(req.query.height) || 1024;
     const date = req.query.date || null;
-    const format = req.query.format || 'png'; // png | webp | jpeg
+    const extFormat = { jpg: 'jpeg' }[req.params.ext] || req.params.ext;
+    const format = req.query.format || extFormat || 'png'; // png | webp | jpeg
     const size = Math.min(parseInt(req.query.size) || 0, 4096) || null; // resize to fit size x size
 
     const { imageBuffer, observationDate, contentType } = await getSunImageVariantCached({
@@ -290,7 +293,7 @@ app.get('/sun/image', async (req, res) => {
     const headers = {
       'Content-Type': contentType,
       'Content-Length': imageBuffer.byteLength,
-      'Cache-Control': 'public, max-age=600',
+      'Cache-Control': 'public, max-age=600, stale-while-revalidate=1800',
     };
 
     // Send the actual observation date so the frontend can request matching overlay data
