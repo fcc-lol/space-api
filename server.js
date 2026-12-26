@@ -130,6 +130,11 @@ Promise.allSettled([
   (results) => console.log('Warm-up:', results.map((r) => r.status).join(', ')),
 );
 
+// Passes a failed data source on to the error handler at the bottom of this
+// file. Without this, one error from NASA would crash the whole server.
+const catchErrors = (handler) => (req, res, next) =>
+  handler(req, res, next).catch(next);
+
 app.get('/', (req, res) => {
   res.send('space-api');
 });
@@ -142,7 +147,7 @@ app.get('/status-page', (req, res) => {
   res.sendFile(filePath);
 });
 
-app.get('/solarflares', async (req, res) => {
+app.get('/solarflares', catchErrors(async (req, res) => {
   console.log('Getting solar flares');
 
   const response = await fetchDataCached(
@@ -151,9 +156,9 @@ app.get('/solarflares', async (req, res) => {
     req.query.endDate || null,
   );
   res.json(response);
-});
+}));
 
-app.get('/sep', async (req, res) => {
+app.get('/sep', catchErrors(async (req, res) => {
   console.log('Getting SEPs');
 
   const response = await fetchDataCached(
@@ -162,9 +167,9 @@ app.get('/sep', async (req, res) => {
     req.query.endDate || null,
   );
   res.json(response);
-});
+}));
 
-app.get('/cmes', async (req, res) => {
+app.get('/cmes', catchErrors(async (req, res) => {
   console.log('Getting coronal mass ejections');
 
   const response = await fetchDataCached(
@@ -173,7 +178,7 @@ app.get('/cmes', async (req, res) => {
     req.query.endDate || null,
   );
   res.json(response);
-});
+}));
 
 app.get('/earthnow/list', async (req, res) => {
   try {
@@ -222,7 +227,7 @@ app.get('/earthnow/image', async (req, res) => {
   }
 });
 
-app.get('/earthnow/metadata', async (req, res) => {
+app.get('/earthnow/metadata', catchErrors(async (req, res) => {
   const date = req.query.date || 'latest';
   const variant = req.query.variant || 'natural';
   const index = req.query.index || 0;
@@ -231,7 +236,7 @@ app.get('/earthnow/metadata', async (req, res) => {
 
   const response = await getEarthImageryMetadataCached(date, variant, index);
   res.json(response);
-});
+}));
 
 // Sun images routes
 app.get('/sun/metadata', async (req, res) => {
@@ -391,10 +396,10 @@ app.get('/sun/image-params', (req, res) => {
   });
 });
 
-app.get('/neos', async (req, res) => {
+app.get('/neos', catchErrors(async (req, res) => {
   const response = await getNeoFeedCached();
   res.json(response);
-});
+}));
 
 // Moon data endpoint
 app.get('/moon', async (req, res) => {
@@ -487,35 +492,35 @@ app.get('/satellite-positions', async (req, res) => {
   }
 });
 
-app.get('/spaceflight/launches', async (req, res) => {
+app.get('/spaceflight/launches', catchErrors(async (req, res) => {
   console.log('Getting upcoming launches');
 
   const response = await getUpcomingLaunchesCached();
   res.json(response);
-});
+}));
 
-app.get('/spaceflight/next-launch', async (req, res) => {
+app.get('/spaceflight/next-launch', catchErrors(async (req, res) => {
   console.log('Getting next launch');
 
   const launches = await getUpcomingLaunchesCached();
   const nextLaunch = launches.results[0];
   res.json(nextLaunch);
-});
+}));
 
-app.get('/spaceflight/events', async (req, res) => {
+app.get('/spaceflight/events', catchErrors(async (req, res) => {
   console.log('Getting upcoming events');
 
   const response = await getUpcomingEventsCached();
   res.json(response);
-});
+}));
 
-app.get('/spaceflight/launcher-configurations', async (req, res) => {
+app.get('/spaceflight/launcher-configurations', catchErrors(async (req, res) => {
   console.log('Getting launch vehicles');
 
   const search = req.query.search;
   const response = await getLauncherConfigurationsCached(search);
   res.json(response);
-});
+}));
 
 app.get('/dmstodecimals', (req, res) => {
   const dmsString = req.query.dms;
@@ -908,12 +913,12 @@ app.get('/status', (req, res) => {
 });
 
 // Force refresh endpoint - clear specific cache entry or all cache
-app.post('/cache/refresh', (req, res) => {
+app.post('/cache/refresh', async (req, res) => {
   const { key } = req.body;
 
   try {
     if (key) {
-      cache.refresh(key);
+      await cache.refresh(key);
       res.json({ message: `Cache refresh initiated for ${key}` });
     } else {
       cache.refreshAll();
@@ -923,6 +928,14 @@ app.post('/cache/refresh', (req, res) => {
     console.log('Force refreshed all cache entries');
     res.status(400).json({ message: error.message });
   }
+});
+
+app.use((error, req, res, next) => {
+  console.error(`Error on ${req.path}:`, error.message);
+  if (res.headersSent) return next(error);
+  // Keep Express's own client errors (such as invalid JSON) as they were
+  if (error.status) return next(error);
+  res.status(502).json({ error: 'Data source unavailable' });
 });
 
 app.listen(port, () => {
